@@ -7,6 +7,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -46,6 +47,7 @@ import net.coreprotect.model.action.EntityActionFilter;
 import net.coreprotect.model.action.LookupActions;
 import net.coreprotect.model.entity.EntitySpawnRecord;
 import net.coreprotect.model.item.InventorySources;
+import net.coreprotect.model.item.ItemTransactionActions;
 import net.coreprotect.model.lookup.EntityLookupContext;
 import net.coreprotect.model.rollback.RollbackRowSnapshot;
 import net.coreprotect.paper.PaperAdapter;
@@ -257,6 +259,9 @@ public class Rollback extends RollbackUtil {
                 });
             }
             itemList.addAll(entityContainerInventoryList);
+            if (inventoryRollback && rollbackType == 0) {
+                dropUntrackedItemDropRows(itemList);
+            }
 
             if (!entityContainerTrackingRowIds.isEmpty()) {
                 Map<Integer, EntitySpawnRecord> containerRecords = EntitySpawnStatement.loadRecords(statement.getConnection(), entityContainerTrackingRowIds);
@@ -442,6 +447,38 @@ public class Rollback extends RollbackUtil {
                 chunkList.put(chunkKey, distance);
             }
             worldList.add(worldId);
+        }
+    }
+
+    /**
+     * Drops item rows an inventory rollback can't undo without duplicating the items.
+     * <p>
+     * Undoing a drop gives the item back, which is only correct if the matching pickup is undone as
+     * well. With "item-pickups" disabled the log holds the minus side of every death but never the
+     * plus side of the player collecting the loot again, so each death cycle would hand out another
+     * copy. The rows are dropped before processing so they are never flagged as rolled back, which
+     * keeps a later restore from removing items that were never given back.
+     */
+    private static void dropUntrackedItemDropRows(List<Object[]> itemList) {
+        Map<String, Integer> skippedByWorld = new LinkedHashMap<>();
+        Iterator<Object[]> rowIterator = itemList.iterator();
+        while (rowIterator.hasNext()) {
+            Object[] row = rowIterator.next();
+            if ((Integer) row[8] != ItemTransactionActions.DROP) {
+                continue;
+            }
+
+            String worldName = WorldUtils.getWorldName((Integer) row[10]);
+            if (worldName.isEmpty() || Config.getConfig(worldName).ITEM_PICKUPS) {
+                continue;
+            }
+
+            rowIterator.remove();
+            skippedByWorld.merge(worldName, 1, Integer::sum);
+        }
+
+        for (Entry<String, Integer> skipped : skippedByWorld.entrySet()) {
+            Chat.console("Skipped " + skipped.getValue() + " item drop row(s) in " + skipped.getKey() + ": undoing a drop duplicates items unless \"item-pickups\" is enabled.");
         }
     }
 
