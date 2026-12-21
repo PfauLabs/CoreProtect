@@ -4,6 +4,7 @@ import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
+import org.bukkit.entity.ArmorStand;
 import org.bukkit.entity.Creature;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.ItemFrame;
@@ -55,7 +56,8 @@ public final class PlayerInteractEntityListener implements Listener {
 
         Entity entity = event.getRightClicked();
         Config config = Config.getConfig(player.getWorld());
-        if (entity instanceof ItemFrame) {
+        if (entity instanceof ItemFrame || entity instanceof ArmorStand) {
+            // an armor stand has no entity interaction history, only logged items
             if (BlockGroup.CONTAINERS.contains(Material.ARMOR_STAND)) {
                 containerInspector.performHangingLookup(player, entity.getLocation());
             }
