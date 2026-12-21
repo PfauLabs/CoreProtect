@@ -1,6 +1,7 @@
 package net.coreprotect.listener.entity;
 
 import org.bukkit.GameMode;
+import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.entity.ArmorStand;
 import org.bukkit.entity.EnderCrystal;
@@ -30,7 +31,8 @@ public final class EntityDamageByEntityListener implements Listener {
             Player player = (Player) event.getDamager();
             if (Boolean.TRUE.equals(ConfigHandler.inspecting.get(player.getName()))) {
                 event.setCancelled(true);
-                HangingBreakByEntityListener.inspectEntity(entity.getLocation().getBlock().getState(), player, null);
+                Location entityLocation = entity.getLocation();
+                HangingBreakByEntityListener.inspectEntity(entityLocation.getBlock().getState(), player, null, entity instanceof EnderCrystal ? null : entityLocation);
             }
         }
     }

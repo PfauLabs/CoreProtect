@@ -3,6 +3,7 @@ package net.coreprotect.listener.entity;
 import java.util.UUID;
 
 import org.bukkit.GameMode;
+import org.bukkit.Location;
 import org.bukkit.block.BlockState;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Hanging;
@@ -31,12 +32,16 @@ public final class HangingBreakByEntityListener implements Listener {
     private static final BlockInspector blockInspector = new BlockInspector();
 
     public static void inspectEntity(BlockState block, Player player, UUID entityUuid) {
+        inspectEntity(block, player, entityUuid, null);
+    }
+
+    public static void inspectEntity(BlockState block, Player player, UUID entityUuid, Location transactionLocation) {
         if (!player.hasPermission("coreprotect.inspect")) {
             Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_PERMISSION));
             ConfigHandler.inspecting.put(player.getName(), false);
             return;
         }
-        blockInspector.performEntityLookup(player, block, entityUuid);
+        blockInspector.performEntityLookup(player, block, entityUuid, transactionLocation);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
