@@ -260,7 +260,7 @@ public class Rollback extends RollbackUtil {
             }
             itemList.addAll(entityContainerInventoryList);
             if (inventoryRollback && rollbackType == 0) {
-                dropUntrackedItemDropRows(itemList);
+                dropUntrackedItemDropRows(itemList, user);
             }
 
             if (!entityContainerTrackingRowIds.isEmpty()) {
@@ -456,15 +456,17 @@ public class Rollback extends RollbackUtil {
      * Undoing a drop gives the item back, which is only correct if the matching pickup is undone as
      * well. With "item-pickups" disabled the log holds the minus side of every death but never the
      * plus side of the player collecting the loot again, so each death cycle would hand out another
-     * copy. The rows are dropped before processing so they are never flagged as rolled back, which
-     * keeps a later restore from removing items that were never given back.
+     * copy. Shot arrows land in the same trap: they are logged on release and recovered through the
+     * pickup listener that flag turns off. The rows are dropped before processing so they are never
+     * flagged as rolled back, which keeps a later restore from removing items that were never given back.
      */
-    private static void dropUntrackedItemDropRows(List<Object[]> itemList) {
+    private static void dropUntrackedItemDropRows(List<Object[]> itemList, CommandSender user) {
         Map<String, Integer> skippedByWorld = new LinkedHashMap<>();
         Iterator<Object[]> rowIterator = itemList.iterator();
         while (rowIterator.hasNext()) {
             Object[] row = rowIterator.next();
-            if ((Integer) row[8] != ItemTransactionActions.DROP) {
+            int rowAction = (Integer) row[8];
+            if (rowAction != ItemTransactionActions.DROP && rowAction != ItemTransactionActions.SHOOT) {
                 continue;
             }
 
@@ -478,7 +480,12 @@ public class Rollback extends RollbackUtil {
         }
 
         for (Entry<String, Integer> skipped : skippedByWorld.entrySet()) {
-            Chat.console("Skipped " + skipped.getValue() + " item drop row(s) in " + skipped.getKey() + ": undoing a drop duplicates items unless \"item-pickups\" is enabled.");
+            int count = skipped.getValue();
+            String message = Phrase.build(Phrase.ROLLBACK_DROPS_SKIPPED, String.valueOf(count), (count == 1 ? Selector.FIRST : Selector.SECOND), skipped.getKey());
+            Chat.console(message);
+            if (user instanceof Player) {
+                Chat.sendMessage(user, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + message);
+            }
         }
     }
 
