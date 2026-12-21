@@ -464,6 +464,13 @@ public final class EntityDeathListener implements Listener {
             return user;
         }
 
+        // Attribute indirect kills (fire, lava, explosions the player triggered) to the
+        // player Minecraft's own combat tracker credits, so they remain rollback-able by name.
+        Player killer = entity.getKiller();
+        if (killer != null) {
+            return killer.getName();
+        }
+
         DamageCause cause = damage == null ? null : damage.getCause();
         if (cause == null) {
             return null;
