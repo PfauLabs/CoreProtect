@@ -304,6 +304,7 @@ public class Language {
         defaults.put(Phrase.TELEPORTED, "Teleported to {0}.");
         defaults.put(Phrase.TELEPORTED_SAFETY, "Teleported you to safety.");
         defaults.put(Phrase.TELEPORT_PLAYERS, "Teleport command can only be used by players.");
+        defaults.put(Phrase.TELEPORT_SPECTATOR_ONLY, "Teleport command can only be used in spectator mode.");
         defaults.put(Phrase.TELEPORT_UNSAFE, "No safe teleport destination was found.");
         defaults.put(Phrase.TIME_DAYS, "{0} {day|days}");
         defaults.put(Phrase.TIME_HOURS, "{0} {hour|hours}");

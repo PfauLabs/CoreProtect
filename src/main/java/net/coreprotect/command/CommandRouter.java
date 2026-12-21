@@ -58,7 +58,12 @@ public final class CommandRouter {
         router.register(new PageSubcommand());
         router.register(new NearSubcommand());
         router.register(new SimpleSubcommand("teleport", Set.of("tp"), "coreprotect.teleport",
-                (sender, command, label, fullArgs) -> TeleportCommand.runCommand(sender, label, sender.hasPermission("coreprotect.teleport"), fullArgs)));
+                (sender, command, label, fullArgs) -> TeleportCommand.runCommand(sender, label, TeleportCommand.hasAccess(sender), fullArgs)) {
+            @Override
+            public boolean canUse(CommandSender sender) {
+                return TeleportCommand.hasAccess(sender);
+            }
+        });
         router.register(new SimpleSubcommand("status", Set.of("stats", "version"), "coreprotect.status",
                 (sender, command, label, fullArgs) -> StatusCommand.runCommand(sender, sender.hasPermission("coreprotect.status"), fullArgs)));
         router.register(new SimpleSubcommand("reload", Collections.emptySet(), "coreprotect.reload",
@@ -271,7 +276,7 @@ public final class CommandRouter {
         }
     }
 
-    private static final class SimpleSubcommand implements Subcommand {
+    private static class SimpleSubcommand implements Subcommand {
         private final String name;
         private final Set<String> aliases;
         private final String permission;

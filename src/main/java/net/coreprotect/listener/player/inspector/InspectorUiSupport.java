@@ -418,7 +418,7 @@ public final class InspectorUiSupport {
         int y = session.y();
         int z = session.z();
         String coordsDisplay = "(x" + x + "/y" + y + "/z" + z + ")";
-        boolean canTeleport = player != null && player.hasPermission("coreprotect.teleport");
+        boolean canTeleport = player != null && TeleportCommand.hasAccess(player);
         if (!canTeleport) {
             return UiBodyLine.of(bannerPrefix + " " + Color.GREY + coordsDisplay);
         }

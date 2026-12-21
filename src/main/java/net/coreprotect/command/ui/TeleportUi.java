@@ -567,7 +567,7 @@ public final class TeleportUi {
     }
 
     private static boolean requirePermission(Player player) {
-        if (!player.hasPermission("coreprotect.teleport")) {
+        if (!TeleportCommand.hasAccess(player)) {
             Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.NO_PERMISSION));
             if (PaperAdapter.ADAPTER != null) {
                 PaperAdapter.ADAPTER.closeUi(player);

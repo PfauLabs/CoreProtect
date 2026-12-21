@@ -480,7 +480,7 @@ public class StandardLookupThread implements Runnable {
                         List<LookupResultUi.ChatLine> chatLines = dialogMode ? new ArrayList<>() : null;
                         List<LookupResultUi.DetailRowSpec> rowSpecs = dialogMode ? new ArrayList<>() : null;
                         boolean canGive = player.hasPermission("coreprotect.give");
-                        boolean canTeleport = player.hasPermission("coreprotect.teleport");
+                        boolean canTeleport = TeleportCommand.hasAccess(player);
                         if (dialogMode) {
                             chatLines.add(LookupResultUi.ChatLine.plain(headerChatLine));
                         }

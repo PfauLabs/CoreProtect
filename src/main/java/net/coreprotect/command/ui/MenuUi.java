@@ -161,7 +161,7 @@ public final class MenuUi {
                     UiAction.callback((p, r) -> runNearLookup(p, safeLabel))));
         }
 
-        if (player.hasPermission("coreprotect.teleport")) {
+        if (TeleportCommand.hasAccess(player)) {
             screen.addButton(UiButton.of(
                     Phrase.build(Phrase.UI_ACTION_TELEPORT),
                     Phrase.build(Phrase.HELP_TELEPORT),
@@ -515,7 +515,7 @@ public final class MenuUi {
         }
         else if (topic.equals("teleport") || topic.equals("tp")) {
             screen.addBody(Color.DARK_AQUA + root + " teleport <world> <x> <y> <z> " + Color.WHITE + "- " + Phrase.build(Phrase.HELP_TELEPORT));
-            if (player.hasPermission("coreprotect.teleport")) {
+            if (TeleportCommand.hasAccess(player)) {
                 screen.addButton(UiButton.of(
                         Phrase.build(Phrase.UI_ACTION_OPEN_TOOL, Phrase.build(Phrase.UI_ACTION_TELEPORT)),
                         UiAction.callback((p, r) -> {
@@ -801,7 +801,7 @@ public final class MenuUi {
                 || sender.hasPermission("coreprotect.rollback")
                 || sender.hasPermission("coreprotect.restore")
                 || sender.hasPermission("coreprotect.lookup.near")
-                || sender.hasPermission("coreprotect.teleport")
+                || TeleportCommand.hasAccess(sender)
                 || sender.hasPermission("coreprotect.status")
                 || sender.hasPermission("coreprotect.help")
                 || hasAnyAdminTool(sender);

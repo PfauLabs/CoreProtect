@@ -5,11 +5,13 @@ import java.util.List;
 import java.util.function.Consumer;
 
 import org.bukkit.Bukkit;
+import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.Server;
 import org.bukkit.World;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
+import org.bukkit.permissions.Permissible;
 
 import net.coreprotect.CoreProtect;
 import net.coreprotect.command.parser.ParserUtils;
@@ -27,6 +29,16 @@ import net.coreprotect.utility.Teleport;
 import net.coreprotect.utility.WorldUtils;
 
 public class TeleportCommand {
+
+    public static boolean hasAccess(Permissible player) {
+        return player.hasPermission("coreprotect.teleport") || player.hasPermission("coreprotect.teleport.spectator");
+    }
+
+    // "coreprotect.teleport.spectator" only grants the command while in spectator mode;
+    // "coreprotect.teleport" carries no such restriction and takes precedence when both are held.
+    private static boolean isSpectatorOnlyViolation(Player player) {
+        return !player.hasPermission("coreprotect.teleport") && player.getGameMode() != GameMode.SPECTATOR;
+    }
 
     protected static void runCommand(CommandSender player, boolean permission, String[] args) {
         runCommand(player, "co", permission, args);
@@ -58,6 +70,11 @@ public class TeleportCommand {
         }
 
         Player executor = (Player) player;
+        if (isSpectatorOnlyViolation(executor)) {
+            Chat.sendMessage(player, Color.DARK_AQUA + "CoreProtect " + Color.WHITE + "- " + Phrase.build(Phrase.TELEPORT_SPECTATOR_ONLY));
+            return;
+        }
+
         if (resultc == 1 && UiDeliveryMode.resolve(executor, false) == UiDeliveryMode.DIALOG) {
             if (openForm(executor, safeLabel)) {
                 return;
@@ -87,6 +104,9 @@ public class TeleportCommand {
         if (player == null) {
             return Phrase.build(Phrase.TELEPORT_PLAYERS);
         }
+        if (isSpectatorOnlyViolation(player)) {
+            return Phrase.build(Phrase.TELEPORT_SPECTATOR_ONLY);
+        }
         String safeLabel = (label == null || label.trim().isEmpty()) ? "co" : label.trim();
         if (CommandThrottle.isTeleportThrottled(player, CommandThrottle.TELEPORT_MILLIS)) {
             return Phrase.build(Phrase.COMMAND_THROTTLED);
@@ -110,6 +130,9 @@ public class TeleportCommand {
         }
         if (targetLocation == null || targetLocation.getWorld() == null) {
             return Phrase.build(Phrase.WORLD_NOT_FOUND, "");
+        }
+        if (isSpectatorOnlyViolation(player)) {
+            return Phrase.build(Phrase.TELEPORT_SPECTATOR_ONLY);
         }
         if (CommandThrottle.isTeleportThrottled(player, CommandThrottle.TELEPORT_MILLIS)) {
             return Phrase.build(Phrase.COMMAND_THROTTLED);
@@ -136,7 +159,7 @@ public class TeleportCommand {
                 Double.toString(y),
                 Double.toString(z)
         };
-        runCommand(player, safeLabel, player.hasPermission("coreprotect.teleport"), args);
+        runCommand(player, safeLabel, hasAccess(player), args);
     }
 
     static PreparedTeleport prepareTeleport(Player executor, String label, String[] args, Consumer<String> errorSink) {
