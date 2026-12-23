@@ -268,7 +268,7 @@ public class Language {
         defaults.put(Phrase.ROLLBACK_CHUNKS_FOUND, "Found {0} {chunk|chunks} to modify.");
         defaults.put(Phrase.ROLLBACK_CHUNKS_MODIFIED, "Modified {0}/{1} {chunk|chunks}.");
         defaults.put(Phrase.ROLLBACK_COMPLETED, "{Rollback|Restore|Preview} completed for \"{0}\".");
-        defaults.put(Phrase.ROLLBACK_DROPS_SKIPPED, "Skipped {0} item {row|rows} in \"{1}\"; enable \"item-pickups\" to roll them back without duplicating items.");
+        defaults.put(Phrase.ROLLBACK_DROPS_SKIPPED, "Skipped {0} item {row|rows} in \"{1}\": \"item-pickups\" is off, so undoing these drops would duplicate items.");
         defaults.put(Phrase.ROLLBACK_EXCLUDED_USERS, "Excluded {user|users}: \"{0}\".");
         defaults.put(Phrase.ROLLBACK_FAILED, "{0} failed: {1}");
         defaults.put(Phrase.ROLLBACK_FINALIZE_FAILED, "{0} completed, but failed to finalize rollback status updates: {1}");
