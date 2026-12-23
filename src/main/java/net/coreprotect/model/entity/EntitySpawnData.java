@@ -3,11 +3,12 @@ package net.coreprotect.model.entity;
 import java.util.UUID;
 
 import org.bukkit.Location;
+import org.bukkit.World;
 import org.bukkit.entity.EntityType;
 
 public final class EntitySpawnData {
 
-    private static final int MAX_PERSISTENCE_ATTEMPTS = 3;
+    public static final int MAX_PERSISTENCE_ATTEMPTS = 3;
 
     public enum Operation {
         VERIFY,
@@ -124,6 +125,10 @@ public final class EntitySpawnData {
         return operation;
     }
 
+    public boolean isLifecycle() {
+        return operation == Operation.VERIFY || operation == Operation.LOCATION || operation == Operation.REMOVED || operation == Operation.REVIVED;
+    }
+
     public UUID getUuid() {
         return uuid;
     }
@@ -176,10 +181,61 @@ public final class EntitySpawnData {
         return removalTime;
     }
 
+    public int getPersistenceAttempts() {
+        return persistenceAttempts;
+    }
+
     public EntitySpawnData retryLog() {
         if (operation != null || persistenceAttempts >= MAX_PERSISTENCE_ATTEMPTS) {
             return null;
         }
         return new EntitySpawnData(null, uuid, null, entityType, location, 0, 0, null, 0, -1L, 0, 0, persistenceAttempts + 1);
+    }
+
+    public boolean canReplaceDeferredLocation(EntitySpawnData previous) {
+        if (operation != Operation.LOCATION || previous.operation != Operation.LOCATION
+                || persistenceAttempts != 0 || previous.persistenceAttempts != 0 || verificationEpoch != previous.verificationEpoch
+                || uuid == null || !uuid.equals(previous.uuid) || location == null || previous.location == null
+                || !Double.isFinite(location.getX()) || !Double.isFinite(location.getY()) || !Double.isFinite(location.getZ())) {
+            return false;
+        }
+        try {
+            World world = location.getWorld();
+            return world != null && world == previous.location.getWorld();
+        }
+        catch (IllegalArgumentException unloadedWorld) {
+            return false;
+        }
+    }
+
+    public EntitySpawnData retryLifecycle() {
+        if (!isLifecycle() || persistenceAttempts + 1 >= MAX_PERSISTENCE_ATTEMPTS) {
+            return null;
+        }
+        return retry(uuid, verificationEpoch);
+    }
+
+    public EntitySpawnData retryVerification(long epoch) {
+        return retryVerification(uuid, epoch);
+    }
+
+    public EntitySpawnData retryVerification(UUID targetUuid, long epoch) {
+        if (operation != Operation.VERIFY || persistenceAttempts >= MAX_PERSISTENCE_ATTEMPTS) {
+            return null;
+        }
+        return retry(targetUuid != null ? targetUuid : uuid, epoch);
+    }
+
+    private EntitySpawnData retry(UUID resolvedUuid, long epoch) {
+        return new EntitySpawnData(operation, resolvedUuid, previousUuid, entityType, location, blockRowId, trackingRowId, state,
+                rolledBack, epoch, killRowId, pairedBlockRowId, persistenceAttempts + 1, removalOrigin, removalTime);
+    }
+
+    public EntitySpawnData relocateVerification(UUID targetUuid) {
+        if (operation != Operation.VERIFY || targetUuid == null || targetUuid.equals(uuid)) {
+            return this;
+        }
+        return new EntitySpawnData(operation, targetUuid, previousUuid, entityType, location, blockRowId, trackingRowId, state,
+                rolledBack, verificationEpoch, killRowId, pairedBlockRowId, persistenceAttempts, removalOrigin, removalTime);
     }
 }

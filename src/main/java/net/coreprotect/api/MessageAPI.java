@@ -7,11 +7,9 @@ import java.util.ArrayList;
 import java.util.List;
 
 import net.coreprotect.api.result.MessageResult;
-import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
-import net.coreprotect.database.Database;
+import net.coreprotect.database.LookupRaw;
 import net.coreprotect.database.statement.UserStatement;
-import net.coreprotect.utility.ErrorReporter;
 import net.coreprotect.utility.WorldUtils;
 
 /**
@@ -23,7 +21,7 @@ public class MessageAPI {
     }
 
     public static List<MessageResult> performChatLookup(String user, int offset) {
-        return performChatLookup(LookupOptions.builder().user(user).time(offset).build());
+        return performChatLookup(LookupOptions.builder().user(user).time(Math.max(0, offset)).build());
     }
 
     public static List<MessageResult> performChatLookup(LookupOptions options) {
@@ -31,7 +29,7 @@ public class MessageAPI {
     }
 
     public static List<MessageResult> performCommandLookup(String user, int offset) {
-        return performCommandLookup(LookupOptions.builder().user(user).time(offset).build());
+        return performCommandLookup(LookupOptions.builder().user(user).time(Math.max(0, offset)).build());
     }
 
     public static List<MessageResult> performCommandLookup(LookupOptions options) {
@@ -39,33 +37,25 @@ public class MessageAPI {
     }
 
     private static List<MessageResult> performLookup(String table, CoreProtectAction action, LookupOptions options) {
-        List<MessageResult> result = new ArrayList<>();
-
-        if (!Config.getGlobal().API_ENABLED) {
-            return result;
-        }
-
-        try (Connection connection = Database.getConnection(false, 1000)) {
-            if (connection == null) {
-                return result;
-            }
-
-            LookupFilter filter = LookupFilter.fromOptions(connection, options);
-            if (filter.hasInvalidUser() || filter.hasInvalidLocation()) {
-                return result;
-            }
-
+        return LookupFilter.execute(options, (connection, filter, selected, result) -> {
             StringBuilder query = new StringBuilder("SELECT time," + ConfigHandler.databaseType.getUserColumn() + ",wid,x,y,z,message FROM ");
             query.append(filter.table(connection, table, "")).append(' ');
             if (filter.hasLocation() && !ConfigHandler.databaseType.isDuckDB()) {
                 query.append(WorldUtils.getWidIndex(table));
             }
             filter.appendWhere(query);
+            List<String> messageBindings = new ArrayList<>();
+            query = new StringBuilder(LookupRaw.appendMessageFilters(query.toString(),
+                    selected.getTextStartsWithAny(),
+                    selected.getTextStartsWithNone(), table, messageBindings));
             query.append(" ORDER BY ").append(ConfigHandler.getDescendingEventOrder());
             filter.appendLimit(query);
 
             try (PreparedStatement statement = connection.prepareStatement(query.toString())) {
-                filter.bind(statement);
+                int parameterIndex = filter.bind(statement);
+                for (String binding : messageBindings) {
+                    statement.setString(parameterIndex++, binding);
+                }
 
                 try (ResultSet results = statement.executeQuery()) {
                     while (results.next()) {
@@ -73,20 +63,7 @@ public class MessageAPI {
                     }
                 }
             }
-        }
-        catch (Exception e) {
-            ErrorReporter.report(e);
-        }
-
-        return result;
-    }
-
-    static Integer getUserId(Connection connection, String user) throws Exception {
-        if (user == null || user.isEmpty() || user.equalsIgnoreCase("#global")) {
-            return null;
-        }
-
-        return UserStatement.findId(connection, user);
+        });
     }
 
     private static MessageResult parseMessageResult(Connection connection, ResultSet results, int actionId) throws Exception {
@@ -100,14 +77,4 @@ public class MessageAPI {
         );
     }
 
-    static int clampToInt(long value) {
-        if (value > Integer.MAX_VALUE) {
-            return Integer.MAX_VALUE;
-        }
-        else if (value < Integer.MIN_VALUE) {
-            return Integer.MIN_VALUE;
-        }
-
-        return (int) value;
-    }
 }

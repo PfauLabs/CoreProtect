@@ -25,7 +25,7 @@ public final class DuckDBLookupQuery {
         return DuckDBSpatialIndex.entityTableExpression(connection, ConfigHandler.prefix, table, entitySpawnRowIds, alias);
     }
 
-    public static String pageQuery(String sourceTable, String baseTable, String where, String columns, boolean orderByTime, int limit, int offset) {
+    public static String pageQuery(String sourceTable, String baseTable, String where, String columns, boolean orderByTime, int limit, long offset) {
         String matchingColumns = orderByTime ? "rowid,time" : "rowid";
         String pageOrder = orderByTime ? "time DESC,rowid DESC" : "rowid DESC";
         String resultOrder = orderByTime ? "page_rows.time DESC NULLS LAST,page_rows.rowid DESC NULLS LAST" : "page_rows.rowid DESC NULLS LAST";
@@ -33,7 +33,7 @@ public final class DuckDBLookupQuery {
                 + "total_rows AS (SELECT COUNT(*) AS count FROM matching_rows),"
                 + "page_rows AS (SELECT " + matchingColumns + " FROM matching_rows ORDER BY " + pageOrder + " LIMIT " + limit + " OFFSET " + offset + ") "
                 + "SELECT total_rows.count,page_rows.rowid AS result_id," + columns + " FROM total_rows "
-                + "LEFT JOIN page_rows ON true LEFT JOIN " + baseTable + " data_rows ON data_rows.rowid=page_rows.rowid "
+                + "LEFT JOIN (page_rows INNER JOIN " + baseTable + " data_rows ON data_rows.rowid=page_rows.rowid) ON true "
                 + "ORDER BY " + resultOrder;
     }
 

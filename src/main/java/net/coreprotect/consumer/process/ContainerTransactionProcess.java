@@ -3,15 +3,14 @@ package net.coreprotect.consumer.process;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 
 import org.bukkit.Location;
 import org.bukkit.Material;
-import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.consumer.Consumer;
+import net.coreprotect.consumer.QueuePayload;
 import net.coreprotect.consumer.Queue;
 import net.coreprotect.database.ConsumerWriteBatch;
 import net.coreprotect.database.logger.ContainerLogger;
@@ -42,25 +41,28 @@ class ContainerTransactionProcess {
     }
 
     static void process(ConsumerWriteBatch preparedStmtContainer, ConsumerWriteBatch preparedStmtItems, int batchCount, int processId, int id, Material type, int forceData, String user, Object object) {
+        if (object instanceof ContainerLogger.PreparedTransaction) {
+            ((ContainerLogger.PreparedTransaction) object).log(preparedStmtContainer, preparedStmtItems, batchCount, user);
+            return;
+        }
         if (!(object instanceof Location)) {
             return;
         }
 
         Location location = (Location) object;
-        Map<Integer, Object> inventories = Consumer.consumerInventories.get(processId);
-        Object inventory = inventories.get(id);
+        Object inventory = QueuePayload.detail(Consumer.consumerObjects.get(processId).get(id));
         if (inventory == null) {
             return;
         }
 
-        String transactingChestId = HopperTransactionUtils.getTransactionId(location);
-        String loggingChestIdSuffix = HopperTransactionUtils.getLoggingIdSuffix(location);
-        String loggingChestId = HopperTransactionUtils.getLoggingId(user, loggingChestIdSuffix);
+        String transactingChestId = HopperTransactionUtils.getTransactionId(user, type, location);
+        String viewerGroupId = HopperTransactionUtils.getViewerGroupId(user, type, location);
+        String loggingChestId = HopperTransactionUtils.getLoggingId(user, type, location);
         HopperTransactionUtils.synchronizeTransaction(transactingChestId,
-                () -> processTransaction(preparedStmtContainer, preparedStmtItems, batchCount, type, forceData, user, inventory, location, transactingChestId, loggingChestIdSuffix, loggingChestId));
+                () -> processTransaction(preparedStmtContainer, preparedStmtItems, batchCount, processId, id, type, forceData, user, inventory, location, transactingChestId, viewerGroupId, loggingChestId));
     }
 
-    private static void processTransaction(ConsumerWriteBatch preparedStmtContainer, ConsumerWriteBatch preparedStmtItems, int batchCount, Material type, int forceData, String user, Object inventory,
+    private static void processTransaction(ConsumerWriteBatch preparedStmtContainer, ConsumerWriteBatch preparedStmtItems, int batchCount, int processId, int id, Material type, int forceData, String user, Object inventory,
             Location location, String transactingChestId, String loggingChestIdSuffix, String loggingChestId) {
         if (ConfigHandler.loggingChest.get(loggingChestId) == null) {
             return;
@@ -73,24 +75,22 @@ class ContainerTransactionProcess {
         }
         int force_size = Queue.getForceContainerSize(loggingChestId);
         if (current_chest == forceData || force_size > 0) { // This prevents client side chest sorting mods from messing things up.
-            ContainerLogger.log(preparedStmtContainer, preparedStmtItems, batchCount, user, type, inventory, location);
-            List<ItemStack[]> old = ConfigHandler.oldContainer.get(loggingChestId);
-            if (old == null || old.isEmpty()) {
-                clearContainerTransaction(transactingChestId, loggingChestIdSuffix, loggingChestId);
+            try {
+                ContainerLogger.log(preparedStmtContainer, preparedStmtItems, batchCount, user, type, inventory, location,
+                        prepared -> Consumer.consumerObjects.get(processId).put(id, prepared));
+            }
+            finally {
+                List<ItemStack[]> old = ConfigHandler.oldContainer.get(loggingChestId);
+                if (old == null || old.isEmpty()) {
+                    clearContainerTransaction(transactingChestId, loggingChestIdSuffix, loggingChestId);
+                }
             }
         }
         else if (loggingChestId.startsWith("#hopper")) {
             if (force_size == 0 && ConfigHandler.oldContainer.getOrDefault(loggingChestId, Collections.synchronizedList(new ArrayList<>())).size() == 1
                     && HopperTransactionUtils.pendingDeltaCount(transactingChestId) == 0) {
                 int loopCount = ConfigHandler.loggingChest.getOrDefault(loggingChestId, 0);
-                int maxInventorySize = (99 * 54);
-                try {
-                    Inventory checkInventory = (Inventory) inventory;
-                    maxInventorySize = checkInventory.getSize() * checkInventory.getMaxStackSize();
-                }
-                catch (Exception e) {
-                    // use default of 5,346
-                }
+                int maxInventorySize = 99 * (inventory instanceof ItemStack[] ? ((ItemStack[]) inventory).length : 54);
 
                 if (loopCount > maxInventorySize) {
                     ItemStack[] destinationContents = null;
@@ -118,5 +118,48 @@ class ContainerTransactionProcess {
         ConfigHandler.loggingChest.remove(loggingId);
         Queue.removeForceContainer(loggingId);
         HopperTransactionUtils.removeOwner(transactionId, loggingId);
+    }
+
+    static void discard(int processId, int failedIndex, Material type, int forceData, String user, Location location) {
+        if (location.getWorld() == null) {
+            return;
+        }
+        String transactionId = HopperTransactionUtils.getTransactionId(user, type, location);
+        String locationSuffix = HopperTransactionUtils.getViewerGroupId(user, type, location);
+        String loggingId = HopperTransactionUtils.getLoggingId(user, type, location);
+        HopperTransactionUtils.synchronizeTransaction(transactionId, () -> {
+            List<ItemStack[]> old = ConfigHandler.oldContainer.get(loggingId);
+            if (old == null || old.isEmpty()) {
+                clearContainerTransaction(transactionId, locationSuffix, loggingId);
+                return;
+            }
+            Integer generation = ConfigHandler.loggingChest.get(loggingId);
+            int forceSize = Queue.getForceContainerSize(loggingId);
+            int snapshotIndex = 0;
+            List<Object[]> queued = Consumer.consumer.get(processId);
+            for (int index = 0; index < failedIndex; index++) {
+                if (Process.inventoryTransactionGeneration(processId, queued.get(index), Process.CONTAINER_TRANSACTION, loggingId) != null) {
+                    snapshotIndex++;
+                }
+            }
+            if (snapshotIndex >= forceSize) {
+                if (generation == null || generation != forceData) {
+                    return;
+                }
+                snapshotIndex = forceSize;
+            }
+            if (snapshotIndex < old.size()) {
+                old.remove(snapshotIndex);
+                if (snapshotIndex < forceSize) {
+                    Queue.pollForceContainer(loggingId, snapshotIndex);
+                }
+                if (type != Material.ENDER_CHEST) {
+                    HopperTransactionUtils.consumeSnapshot(transactionId, loggingId, snapshotIndex);
+                }
+            }
+            if (old.isEmpty()) {
+                clearContainerTransaction(transactionId, locationSuffix, loggingId);
+            }
+        });
     }
 }

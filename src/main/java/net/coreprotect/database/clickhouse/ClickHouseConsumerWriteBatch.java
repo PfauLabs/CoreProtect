@@ -3,6 +3,8 @@ package net.coreprotect.database.clickhouse;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLDataException;
+import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -23,34 +25,44 @@ import net.coreprotect.consumer.Consumer;
 import net.coreprotect.database.ConsumerEntitySpawnUpdates;
 import net.coreprotect.database.ConsumerWriteBatch;
 import net.coreprotect.database.Database;
+import net.coreprotect.model.entity.EntitySpawnIdentity;
 import net.coreprotect.model.rollback.RollbackUpdateTargets;
 import net.coreprotect.utility.ErrorReporter;
+import net.coreprotect.utility.StringUtils;
 
 public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
 
-    private static final int TARGET_BATCH_ROWS = 100_000;
+    public static final int ENTITY_BATCH_SIZE = 500;
+    public static final int TARGET_BATCH_ROWS = 100_000;
+    public static final int ROLLBACK_PREFETCH_ROWS = TARGET_BATCH_ROWS / 2;
 
     private final ClickHouseDatabase database;
     private final String userTable;
     private final String usernameLogTable;
     private final ClickHouseEntitySpawnUpdates entitySpawnUpdates;
     private final EnumMap<ClickHouseFamily, Map<Long, ClickHouseEventPointer>> localPointers = new EnumMap<>(ClickHouseFamily.class);
+    private final EnumMap<ClickHouseFamily, Map<Long, ClickHouseEventPointer>> rollbackTargets = new EnumMap<>(ClickHouseFamily.class);
     private final Map<Long, Integer> localBlockActions = new HashMap<>();
     private final Map<String, UserRow> usersByName = new HashMap<>();
     private final Map<String, UserRow> usersByUuid = new HashMap<>();
     private final Map<String, Integer> userAliases = new HashMap<>();
     private final Set<String> usernameHistory = new HashSet<>();
     private final EnumMap<ReferenceKind, Map<Integer, String>> localReferences = new EnumMap<>(ReferenceKind.class);
-    private final EnumMap<ReferenceKind, Map<Integer, String>> unpublishedReferences = new EnumMap<>(ReferenceKind.class);
+    private final EnumMap<ReferenceKind, Map<String, Integer>> localReferenceIds = new EnumMap<>(ReferenceKind.class);
     private ClickHouseWriteBatch batch;
     private boolean closed;
+    private boolean commitAttempted;
+    private boolean commitDefinitelyRejected;
+    private Throwable commitFailure;
+    private boolean ownsConsumerTransaction;
+    private Integer pendingDatabaseLockStatus;
 
     public ClickHouseConsumerWriteBatch(ClickHouseDatabase database, String prefix) {
         this.database = Objects.requireNonNull(database, "database");
-        String validatedPrefix = prefix == null || prefix.isEmpty() ? "" : ClickHouseIdentifiers.requireIdentifier(prefix, "ClickHouse table prefix");
-        userTable = validatedPrefix + ClickHouseFamily.USER.getTableName();
-        usernameLogTable = validatedPrefix + ClickHouseFamily.USERNAME_LOG.getTableName();
-        entitySpawnUpdates = new ClickHouseEntitySpawnUpdates(this, validatedPrefix + "event_data");
+        String validatedPrefix = ClickHouseIdentifiers.requirePrefix(prefix);
+        userTable = ClickHouseIdentifiers.quote(validatedPrefix + ClickHouseFamily.USER.getTableName(), "ClickHouse table");
+        usernameLogTable = ClickHouseIdentifiers.quote(validatedPrefix + ClickHouseFamily.USERNAME_LOG.getTableName(), "ClickHouse table");
+        entitySpawnUpdates = new ClickHouseEntitySpawnUpdates(this, ClickHouseIdentifiers.quote(validatedPrefix + "event_data", "ClickHouse table"));
     }
 
     @Override
@@ -59,10 +71,16 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
         if (batch != null) {
             throw new IllegalStateException("ClickHouse consumer batch is already active");
         }
+        commitAttempted = false;
+        commitDefinitelyRejected = false;
+        commitFailure = null;
         batch = database.newWriteBatch();
         clearBatchState();
         entitySpawnUpdates.beginBatch();
-        Consumer.transacting = true;
+        ownsConsumerTransaction = Consumer.isConsumerThread() && !Consumer.transacting;
+        if (ownsConsumerTransaction) {
+            Consumer.transacting = true;
+        }
     }
 
     @Override
@@ -70,10 +88,20 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
         ClickHouseWriteBatch current = requireBatch();
         boolean published = false;
         try {
+            entitySpawnUpdates.validateKillLinks();
             database.publish(current);
             published = true;
             try {
+                Map<Integer, String> blockData = localReferences.get(ReferenceKind.BLOCK_DATA);
+                if (blockData != null && !blockData.isEmpty()) {
+                    database.cachePublishedBlockData(blockData);
+                }
+                localReferences.forEach((kind, references) ->
+                        references.forEach((id, value) -> ConfigHandler.cachePublishedIdentifier(kind, id, value)));
                 publishUserCaches();
+                if (pendingDatabaseLockStatus != null) {
+                    database.recordDatabaseLockStatus(pendingDatabaseLockStatus.intValue());
+                }
             }
             finally {
                 entitySpawnUpdates.batchPublished();
@@ -81,20 +109,36 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
             return true;
         }
         catch (Exception exception) {
+            commitFailure = exception;
             ErrorReporter.report(exception);
             return published;
         }
         finally {
+            commitAttempted = current.wasPublicationAttempted();
+            commitDefinitelyRejected = current.wasPublicationDefinitelyRejected();
             current.close();
             batch = null;
             if (!published) {
-                discardReferenceCache(Collections.emptyMap());
                 entitySpawnUpdates.batchDiscarded();
             }
             clearBatchState();
-            Consumer.transacting = false;
-            Consumer.interrupt = false;
+            releaseConsumerTransaction();
         }
+    }
+
+    @Override
+    public boolean wasCommitAttempted() {
+        return commitAttempted;
+    }
+
+    @Override
+    public boolean wasCommitDefinitelyRejected() {
+        return commitDefinitelyRejected;
+    }
+
+    @Override
+    public Throwable getCommitFailure() {
+        return commitFailure;
     }
 
     @Override
@@ -109,11 +153,17 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
         }
         batch.close();
         batch = null;
-        discardReferenceCache(Collections.emptyMap());
         clearBatchState();
         entitySpawnUpdates.batchDiscarded();
-        Consumer.transacting = false;
-        Consumer.interrupt = false;
+        releaseConsumerTransaction();
+    }
+
+    private void releaseConsumerTransaction() {
+        if (ownsConsumerTransaction) {
+            ownsConsumerTransaction = false;
+            Consumer.transacting = false;
+            Consumer.interrupt = false;
+        }
     }
 
     @Override
@@ -144,7 +194,7 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
     @Override
     public int resolveUserId(String user, String uuid) throws Exception {
         requireBatch();
-        String requiredUser = requireText(user, "user");
+        String requiredUser = StringUtils.normalizeUsername(requireText(user, "user"));
         String normalizedUuid = normalizeUuid(uuid);
         String cacheKey = normalizeName(requiredUser);
         Integer cachedId = cachedUserId(cacheKey, normalizedUuid);
@@ -170,7 +220,8 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
             }
         }
 
-        int rowId = database.canonicalUserId(user, uuid, row == null ? null : row.id);
+        Integer existingId = row == null || (!uuid.isEmpty() && !row.uuid.isEmpty() && !uuid.equals(row.uuid)) ? null : row.id;
+        int rowId = database.canonicalUserId(user, uuid, existingId);
         if (row == null || row.id != rowId) {
             row = findStagedUserById(rowId);
             if (row == null) {
@@ -189,7 +240,10 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
             row = new UserRow(rowId, user, uuid);
             changed = true;
         }
-        stageUser(row);
+        else if (updateIdentity) {
+            events().addUserVersion(rowId, time, user, uuid);
+        }
+        stageUser(user, row);
         userAliases.put(cacheKey, row.id);
         return new UserResolution(row, changed);
     }
@@ -197,7 +251,7 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
     @Override
     public void recordUsername(String user, String uuid, int retainHistory, int time) throws Exception {
         requireBatch();
-        String requiredUser = requireText(user, "user");
+        String requiredUser = StringUtils.normalizeUsername(requireText(user, "user"));
         String requiredUuid = requireText(uuid, "uuid");
         if (ConfigHandler.isBlacklisted(requiredUser)) {
             return;
@@ -213,6 +267,7 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
     public void updateDatabaseLock(int status, int time) throws Exception {
         requireBatch();
         events().addDatabaseLock(time, status);
+        pendingDatabaseLockStatus = Integer.valueOf(status);
     }
 
     @Override
@@ -221,10 +276,10 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
         Objects.requireNonNull(kind, "kind");
         String requiredValue = Objects.requireNonNull(value, "value");
         Map<Integer, String> references = localReferences.computeIfAbsent(kind, ignored -> new HashMap<>());
-        for (Map.Entry<Integer, String> reference : references.entrySet()) {
-            if (reference.getKey() != id && reference.getValue().equals(requiredValue)) {
-                throw referenceConflict(kind, id, requiredValue, reference.getKey(), reference.getValue());
-            }
+        Map<String, Integer> referenceIds = localReferenceIds.computeIfAbsent(kind, ignored -> new HashMap<>());
+        Integer existingId = referenceIds.get(requiredValue);
+        if (existingId != null && existingId.intValue() != id) {
+            throw referenceConflict(kind, id, requiredValue, existingId.intValue(), requiredValue);
         }
         String stagedValue = references.get(id);
         if (stagedValue != null) {
@@ -234,34 +289,9 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
             return;
         }
 
-        Map<Integer, String> unpublished = unpublishedReferences.computeIfAbsent(kind, ignored -> new HashMap<>());
-        unpublished.put(id, requiredValue);
+        events().addReference(kind, id, requiredValue);
         references.put(id, requiredValue);
-        try {
-            switch (kind) {
-                case ART:
-                    events().addArtMap(id, requiredValue);
-                    break;
-                case BLOCK_DATA:
-                    events().addBlockDataMap(id, requiredValue);
-                    break;
-                case ENTITY:
-                    events().addEntityMap(id, requiredValue);
-                    break;
-                case MATERIAL:
-                    events().addMaterialMap(id, requiredValue);
-                    break;
-                case WORLD:
-                    events().addWorld(id, requiredValue);
-                    break;
-                default:
-                    throw new IllegalArgumentException("Unsupported ClickHouse reference kind: " + kind);
-            }
-        }
-        catch (Exception exception) {
-            references.remove(id, requiredValue);
-            throw exception;
-        }
+        referenceIds.put(requiredValue, id);
     }
 
     @Override
@@ -354,15 +384,53 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
         events().addEntityInteraction(time, userId, entitySpawnRowId, worldId, x, y, z, type, action, metadata, rolledBack);
     }
 
+    public void prefetchRollbackTargets(Map<Integer, Set<Long>> groups) throws SQLException {
+        requireBatch();
+        rollbackTargets.clear();
+        EnumMap<ClickHouseFamily, Map<Long, ClickHouseEventPointer>> resolved = new EnumMap<>(ClickHouseFamily.class);
+        for (Map.Entry<Integer, Set<Long>> group : groups.entrySet()) {
+            ClickHouseFamily family = rollbackFamily(group.getKey());
+            Map<Long, ClickHouseEventPointer> local = localPointers.get(family);
+            Map<Long, ClickHouseEventPointer> targets = resolved.computeIfAbsent(family, ignored -> new LinkedHashMap<>());
+            for (Long rowId : group.getValue()) {
+                if (rowId != null && rowId > 0 && (local == null || !local.containsKey(rowId))) {
+                    targets.put(rowId, null);
+                }
+            }
+        }
+        for (Map.Entry<ClickHouseFamily, Map<Long, ClickHouseEventPointer>> group : resolved.entrySet()) {
+            Map<Long, ClickHouseEventPointer> targets = group.getValue();
+            if (!targets.isEmpty()) {
+                try {
+                    targets.putAll(database.resolveAvailableEventPointers(group.getKey(), new ArrayList<>(targets.keySet())));
+                }
+                catch (SQLDataException | SQLIntegrityConstraintViolationException exception) {
+                    if (exception.getSuppressed().length != 0) {
+                        throw exception;
+                    }
+                    targets.clear();
+                }
+            }
+        }
+        rollbackTargets.putAll(resolved);
+    }
+
     @Override
     public void updateRolledBack(int target, int rolledBack, List<Long> rowIds) throws Exception {
         ClickHouseFamily family = rollbackFamily(target);
         Set<Long> unique = validateRowIds(rowIds);
         Map<Long, ClickHouseEventPointer> resolved = new LinkedHashMap<>();
         Map<Long, ClickHouseEventPointer> local = localPointers.get(family);
+        Map<Long, ClickHouseEventPointer> prefetched = rollbackTargets.get(family);
         List<Long> remote = new ArrayList<>();
         for (Long rowId : unique) {
             ClickHouseEventPointer pointer = local == null ? null : local.get(rowId);
+            if (pointer == null && prefetched != null && prefetched.containsKey(rowId)) {
+                pointer = prefetched.get(rowId);
+                if (pointer == null) {
+                    continue;
+                }
+            }
             if (pointer == null) {
                 remote.add(rowId);
             }
@@ -371,39 +439,12 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
             }
         }
         if (!remote.isEmpty()) {
-            resolved.putAll(database.resolveEventPointers(family, remote));
+            resolved.putAll(database.resolveAvailableEventPointers(family, remote));
         }
         for (Long rowId : unique) {
             ClickHouseEventPointer pointer = resolved.get(rowId);
-            if (pointer == null) {
-                throw new SQLException("Unable to resolve ClickHouse " + family.getTableName() + " row ID " + rowId);
-            }
-            requireBatch().addRollback(pointer, rolledBack);
-        }
-    }
-
-    @Override
-    public void updateRolledBackRows(int target, int rolledBack, List<Object[]> rows) throws Exception {
-        Objects.requireNonNull(rows, "rows");
-        ClickHouseFamily family = rollbackFamily(target);
-        if (family == ClickHouseFamily.ENTITY_CONTAINER) {
-            ConsumerWriteBatch.super.updateRolledBackRows(target, rolledBack, rows);
-            return;
-        }
-        ClickHouseWriteBatch current = requireBatch();
-        Set<Long> unique = new LinkedHashSet<>();
-        for (Object[] row : rows) {
-            if (row == null || row.length <= 10
-                    || !(row[0] instanceof Long)
-                    || !(row[1] instanceof Integer)
-                    || !(row[3] instanceof Integer)
-                    || !(row[5] instanceof Integer)
-                    || !(row[10] instanceof Integer)) {
-                throw new IllegalArgumentException("ClickHouse rollback rows are missing required event coordinates");
-            }
-            long rowId = (Long) row[0];
-            if (unique.add(rowId)) {
-                current.addRollback(family, rowId, (Integer) row[1], (Integer) row[10], (Integer) row[3], (Integer) row[5], rolledBack);
+            if (pointer != null) {
+                requireBatch().addRollback(pointer, rolledBack);
             }
         }
     }
@@ -412,6 +453,11 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
     public ConsumerEntitySpawnUpdates entitySpawnUpdates() {
         requireBatch();
         return entitySpawnUpdates;
+    }
+
+    public Map<Integer, EntitySpawnIdentity> prefetchEntityIdentities(Set<UUID> uuids, Set<Integer> rowIds) throws Exception {
+        requireBatch();
+        return entitySpawnUpdates.prefetchIdentities(uuids, rowIds);
     }
 
     @Override
@@ -489,12 +535,12 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
     }
 
     private UserRow findStagedUserById(int id) {
-        for (UserRow row : usersByName.values()) {
+        for (UserRow row : usersByUuid.values()) {
             if (row.id == id) {
                 return row;
             }
         }
-        for (UserRow row : usersByUuid.values()) {
+        for (UserRow row : usersByName.values()) {
             if (row.id == id) {
                 return row;
             }
@@ -505,8 +551,11 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
     private Integer cachedUserId(String user, String uuid) {
         Integer id = userAliases.get(user);
         if (id != null) {
-            UserRow row = findStagedUserById(id);
-            return uuid.isEmpty() || (row != null && uuid.equals(row.uuid)) ? id : null;
+            if (uuid.isEmpty()) {
+                return id;
+            }
+            UserRow row = usersByUuid.get(uuid);
+            return row != null && row.id == id ? id : null;
         }
         id = ConfigHandler.playerIdCache.get(user);
         return id != null && (uuid.isEmpty() || uuid.equals(ConfigHandler.uuidCache.get(user))) ? id : null;
@@ -514,7 +563,7 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
 
     private UserRow findUserByName(String user) throws SQLException {
         String sql = "SELECT rowid,`user`,uuid FROM " + userTable
-                + " WHERE lowerUTF8(`user`)=lowerUTF8(?) ORDER BY (uuid!='') DESC,rowid LIMIT 1";
+                + " WHERE lowerUTF8(`user`)=lowerUTF8(?) ORDER BY " + ClickHouseDatabase.USER_NAME_ORDER + " LIMIT 1";
         try (Connection connection = openConnection(); PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, user);
             return readUser(statement);
@@ -542,9 +591,7 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
             if (!resultSet.next()) {
                 return null;
             }
-            UserRow row = new UserRow(toIntId(resultSet.getLong(1), "user"), resultSet.getString(2), normalizeUuid(resultSet.getString(3)));
-            stageUser(row);
-            return row;
+            return new UserRow(toIntId(resultSet.getLong(1), "user"), resultSet.getString(2), normalizeUuid(resultSet.getString(3)));
         }
     }
 
@@ -601,31 +648,35 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
     }
 
     private static SQLException referenceConflict(ReferenceKind kind, int id, String value, int storedId, String storedValue) {
-        return new SQLException("ClickHouse " + kind.name().toLowerCase(Locale.ROOT) + " reference " + id + "='" + value + "' conflicts with " + storedId + "='" + storedValue + "'");
+        return new SQLIntegrityConstraintViolationException("ClickHouse " + kind.name().toLowerCase(Locale.ROOT) + " reference " + id + "='" + value + "' conflicts with " + storedId + "='" + storedValue + "'");
     }
 
-    private void stageUser(UserRow row) {
-        usersByName.put(normalizeName(row.name), row);
+    private void stageUser(String user, UserRow row) {
+        usersByName.put(normalizeName(user), row);
         if (!row.uuid.isEmpty()) {
             usersByUuid.put(row.uuid, row);
         }
     }
 
-    private static void cacheUser(UserRow row) {
-        String key = normalizeName(row.name);
+    private static void cacheUser(String key, UserRow row) {
         ConfigHandler.playerIdCache.put(key, row.id);
         ConfigHandler.playerIdCacheReversed.put(row.id, row.name);
         if (!row.uuid.isEmpty()) {
             ConfigHandler.uuidCache.put(key, row.uuid);
             ConfigHandler.uuidCacheReversed.put(row.uuid, row.name);
         }
+        else {
+            ConfigHandler.uuidCache.remove(key);
+        }
     }
 
     private void publishUserCaches() {
-        for (UserRow row : usersByName.values()) {
-            cacheUser(row);
-        }
-        ConfigHandler.playerIdCache.putAll(userAliases);
+        userAliases.forEach((name, id) -> {
+            UserRow row = usersByName.get(name);
+            if (row != null && row.id == id) {
+                cacheUser(name, usersByUuid.getOrDefault(row.uuid, row));
+            }
+        });
     }
 
     private void unstageUser(UserRow row) {
@@ -641,11 +692,10 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
             pointers.put(entry.getKey(), new LinkedHashMap<>(entry.getValue()));
         }
         return new AdapterCheckpoint(pointers, localBlockActions, usersByName, usersByUuid, userAliases,
-                usernameHistory, localReferences, unpublishedReferences);
+                usernameHistory, localReferences, pendingDatabaseLockStatus);
     }
 
     private void restore(AdapterCheckpoint checkpoint) {
-        discardReferenceCache(checkpoint.unpublishedReferences);
         localPointers.clear();
         for (Map.Entry<ClickHouseFamily, Map<Long, ClickHouseEventPointer>> entry : checkpoint.localPointers.entrySet()) {
             localPointers.put(entry.getKey(), new LinkedHashMap<>(entry.getValue()));
@@ -661,31 +711,27 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
         usernameHistory.clear();
         usernameHistory.addAll(checkpoint.usernameHistory);
         localReferences.clear();
-        checkpoint.localReferences.forEach((kind, references) -> localReferences.put(kind, new HashMap<>(references)));
-        unpublishedReferences.clear();
-        checkpoint.unpublishedReferences.forEach((kind, references) -> unpublishedReferences.put(kind, new HashMap<>(references)));
-    }
-
-    private void discardReferenceCache(Map<ReferenceKind, Map<Integer, String>> retainedReferences) {
-        unpublishedReferences.forEach((kind, references) -> {
-            Map<Integer, String> retained = retainedReferences.get(kind);
-            references.forEach((id, value) -> {
-                if (retained == null || !value.equals(retained.get(id))) {
-                    ConfigHandler.uncacheIdentifier(kind, id, value);
-                }
-            });
+        localReferenceIds.clear();
+        checkpoint.localReferences.forEach((kind, references) -> {
+            localReferences.put(kind, new HashMap<>(references));
+            Map<String, Integer> ids = new HashMap<>(references.size());
+            references.forEach((id, value) -> ids.put(value, id));
+            localReferenceIds.put(kind, ids);
         });
+        pendingDatabaseLockStatus = checkpoint.pendingDatabaseLockStatus;
     }
 
     private void clearBatchState() {
         localPointers.clear();
+        rollbackTargets.clear();
         localBlockActions.clear();
         usersByName.clear();
         usersByUuid.clear();
         userAliases.clear();
         usernameHistory.clear();
         localReferences.clear();
-        unpublishedReferences.clear();
+        localReferenceIds.clear();
+        pendingDatabaseLockStatus = null;
     }
 
     private void ensureOpen() {
@@ -707,6 +753,9 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
     }
 
     private static ClickHouseFamily rollbackFamily(int target) {
+        if (target == RollbackUpdateTargets.SIGN) {
+            return ClickHouseFamily.SIGN;
+        }
         if (target == RollbackUpdateTargets.ENTITY_CONTAINER) {
             return ClickHouseFamily.ENTITY_CONTAINER;
         }
@@ -721,7 +770,7 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
 
     private static int toIntId(long rowId, String family) throws SQLException {
         if (rowId > Integer.MAX_VALUE) {
-            throw new SQLException("ClickHouse " + family + " row IDs exceed CoreProtect's signed integer compatibility range");
+            throw new SQLDataException("ClickHouse " + family + " row IDs exceed CoreProtect's signed integer compatibility range");
         }
         return (int) rowId;
     }
@@ -789,13 +838,13 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
         private final Map<String, Integer> userAliases;
         private final Set<String> usernameHistory;
         private final EnumMap<ReferenceKind, Map<Integer, String>> localReferences = new EnumMap<>(ReferenceKind.class);
-        private final EnumMap<ReferenceKind, Map<Integer, String>> unpublishedReferences = new EnumMap<>(ReferenceKind.class);
+        private final Integer pendingDatabaseLockStatus;
 
         private AdapterCheckpoint(EnumMap<ClickHouseFamily, Map<Long, ClickHouseEventPointer>> localPointers, Map<Long, Integer> localBlockActions,
                 Map<String, UserRow> usersByName, Map<String, UserRow> usersByUuid,
                 Map<String, Integer> userAliases, Set<String> usernameHistory,
                 EnumMap<ReferenceKind, Map<Integer, String>> localReferences,
-                EnumMap<ReferenceKind, Map<Integer, String>> unpublishedReferences) {
+                Integer pendingDatabaseLockStatus) {
             this.localPointers = localPointers;
             this.localBlockActions = new HashMap<>(localBlockActions);
             this.usersByName = new HashMap<>(usersByName);
@@ -803,7 +852,7 @@ public final class ClickHouseConsumerWriteBatch implements ConsumerWriteBatch {
             this.userAliases = new HashMap<>(userAliases);
             this.usernameHistory = new HashSet<>(usernameHistory);
             localReferences.forEach((kind, references) -> this.localReferences.put(kind, new HashMap<>(references)));
-            unpublishedReferences.forEach((kind, references) -> this.unpublishedReferences.put(kind, new HashMap<>(references)));
+            this.pendingDatabaseLockStatus = pendingDatabaseLockStatus;
         }
     }
 

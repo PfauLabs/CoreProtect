@@ -4,6 +4,7 @@ import java.util.Arrays;
 import java.util.Set;
 
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemStack;
@@ -12,6 +13,7 @@ import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.utility.HopperTransactionUtils;
 import net.coreprotect.utility.ItemUtils;
+import net.coreprotect.utility.Validate;
 
 public final class HopperPushListener {
 
@@ -44,9 +46,13 @@ public final class HopperPushListener {
             return;
         }
 
-        HopperTransactionUtils.recordItemRemoved(HopperTransactionUtils.getTransactionId(location), movedItem);
-        HopperPullListener.flushPendingPull(destinationLocation, destinationInventory, destinationContainer);
-        if (!Config.getConfig(location.getWorld()).ITEM_TRANSACTIONS) {
+        ConfigHandler.hopperAbort.remove(loggingChestId);
+
+        if (Validate.isContainer(sourceHolder) && Validate.isHopper(sourceHolder)) {
+            HopperTransactionUtils.recordItemRemoved(HopperTransactionUtils.getTransactionId(location), movedItem);
+        }
+        HopperPullListener.flushPendingPull(destinationLocation, destinationContainer);
+        if (!Config.getConfig(location.getWorld()).CONTAINER_TRANSACTIONS) {
             return;
         }
         if (Config.getConfig(location.getWorld()).HOPPER_FILTER_META && !movedItem.hasItemMeta()) {
@@ -54,9 +60,7 @@ public final class HopperPushListener {
             return;
         }
 
-        ContainerTransactionDispatcher.submit(destinationLocation, () -> {
-            ConfigHandler.hopperSuccess.put(loggingChestId, new Object[] { destinationContainer, movedItem });
-            InventoryChangeListener.onHopperInventoryInteract(user, destinationInventory, destinationContainer, destinationLocation, movedItem);
-        });
+        Material destinationType = InventoryChangeListener.resolveContainerType(destinationHolder);
+        ContainerCapture.begin(user, destinationType, destinationLocation.clone(), destinationInventory, destinationContainer, null);
     }
 }
