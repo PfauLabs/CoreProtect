@@ -466,7 +466,8 @@ public class Rollback extends RollbackUtil {
         while (rowIterator.hasNext()) {
             Object[] row = rowIterator.next();
             int rowAction = (Integer) row[8];
-            if (rowAction != ItemTransactionActions.DROP && rowAction != ItemTransactionActions.SHOOT) {
+            boolean itemRow = row.length > 14 && row[14] instanceof Integer && (Integer) row[14] == InventorySources.ITEM;
+            if (!itemRow || (rowAction != ItemTransactionActions.DROP && rowAction != ItemTransactionActions.SHOOT)) {
                 continue;
             }
 
